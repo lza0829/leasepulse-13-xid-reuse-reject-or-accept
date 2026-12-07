@@ -11,7 +11,7 @@ export default function Half() {
   return (
     <div className="page">
       <h1>半协商</h1>
-      <p className="lead">停在已 Offer、未 Request。放弃会作废对应 Offer。</p>
+      <p className="lead">停在已 Offer、未 Request。放弃会作废对应 Offer；同 XID 覆盖重 Discover 时，旧条目标为已取代，新条目继续进行中。</p>
       <div className="panel">
         <div className="row">
           <label>半协商ID<input type="number" value={hid} onChange={(e) => setHid(+e.target.value || 0)} /></label>

@@ -62,10 +62,12 @@ def get_policy() -> dict:
 
 
 def set_policy(fields: dict) -> dict:
-    allowed = {"lease_sec", "t1_ratio", "t2_ratio", "early_renew", "sticky_ip", "conflict_probe", "stop_grant"}
+    allowed = {"lease_sec", "t1_ratio", "t2_ratio", "early_renew", "sticky_ip", "conflict_probe", "stop_grant", "xid_reuse"}
     vals = {k: v for k, v in fields.items() if k in allowed}
     if not vals:
         raise ValueError("无有效字段")
+    if "xid_reuse" in vals and vals["xid_reuse"] not in ("拒复用", "覆盖"):
+        raise ValueError("XID复用口径仅支持：拒复用 / 覆盖")
     sets = ", ".join(f"{k}=?" for k in vals)
     with db() as conn:
         conn.execute(f"UPDATE policy SET {sets} WHERE id=1", tuple(vals.values()))
@@ -123,6 +125,27 @@ def discover(client_id: int, xid: str) -> dict:
             raise ValueError("无此客户端")
         pool_id = client["preferred_pool_id"] or 1
         pool = row(conn.execute("SELECT * FROM pools WHERE id=?", (pool_id,)).fetchone())
+        # 同 XID 重入：只认同客户端、同事务号、仍待确认的 Offer（已 Ack/已作废不占口径）
+        pending = rows(
+            conn.execute(
+                "SELECT * FROM offers WHERE client_id=? AND xid=? AND state='待确认' ORDER BY id",
+                (client_id, xid),
+            ).fetchall()
+        )
+        if pending and pol.get("xid_reuse") != "覆盖":
+            first = pending[0]
+            conn.execute(
+                "INSERT INTO naks(client_id, reason, at) VALUES (?,?,?)",
+                (client_id, f"XID复用拒绝 xid={xid} 首张待确认Offer={first['id']}", now()),
+            )
+            log(conn, "拒授", f"XID复用拒绝 client={client_id} xid={xid} 保留Offer={first['id']}")
+            return {
+                "结果": "拒绝",
+                "说明": "同XID重入被拒，首张Offer仍待确认",
+                "OfferID": first["id"],
+                "XID": xid,
+            }
+        # 覆盖档也先确定能拿到新 IP，再作废旧待确认，避免池耗尽时把旧 Offer 弄丢
         ip = _pick_ip(conn, pool, client)
         if not ip:
             conn.execute(
@@ -134,7 +157,6 @@ def discover(client_id: int, xid: str) -> dict:
         if pol.get("conflict_probe") == "是":
             # demo: host ending with 9 treated as conflict
             if ip.endswith(".9"):
-                alt = _pick_ip(conn, pool, client)
                 # mark .9 used fictively by inserting a phantom occupancy without lease
                 conn.execute(
                     "INSERT OR REPLACE INTO occupancy(ip, lease_id, client_mac, state, at) VALUES (?,?,?,?,?)",
@@ -148,7 +170,20 @@ def discover(client_id: int, xid: str) -> dict:
                         ip = ip_from_pool(pool["network"], host)
                         break
                 if not ip:
+                    conn.execute(
+                        "INSERT INTO naks(client_id, reason, at) VALUES (?,?,?)",
+                        (client_id, "冲突后无空闲", now()),
+                    )
+                    log(conn, "拒授", f"冲突后无空闲 client={client_id} xid={xid}")
                     return {"结果": "拒授", "说明": "冲突后无空闲"}
+        if pending:  # 覆盖档：新 IP 已就位，作废旧待确认并取代其半协商
+            for old in pending:
+                conn.execute("UPDATE offers SET state='作废' WHERE id=?", (old["id"],))
+                conn.execute(
+                    "UPDATE half_nego SET state='已取代' WHERE offer_id=? AND state='进行中'",
+                    (old["id"],),
+                )
+            log(conn, "索址", f"同XID覆盖 xid={xid} 旧Offer={[o['id'] for o in pending]} 作废旧待确认")
         cur = conn.execute(
             "INSERT INTO offers(client_id, pool_id, ip, xid, state, at) VALUES (?,?,?,?,?,?)",
             (client_id, pool["id"], ip, xid, "待确认", now()),

@@ -96,7 +96,8 @@ def init_schema() -> None:
               early_renew TEXT NOT NULL,
               sticky_ip TEXT NOT NULL,
               conflict_probe TEXT NOT NULL,
-              stop_grant TEXT NOT NULL
+              stop_grant TEXT NOT NULL,
+              xid_reuse TEXT NOT NULL DEFAULT '拒复用'
             );
             CREATE TABLE IF NOT EXISTS occupancy(
               id INTEGER PRIMARY KEY,
@@ -114,3 +115,7 @@ def init_schema() -> None:
             );
             '''
         )
+        # 老库迁移：XID 复用口径列（新库已由建表语句带默认值）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(policy)").fetchall()}
+        if "xid_reuse" not in cols:
+            conn.execute("ALTER TABLE policy ADD COLUMN xid_reuse TEXT NOT NULL DEFAULT '拒复用'")
